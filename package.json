@@ -1,0 +1,11 @@
+{
+  "name": "omp-model-omnisync",
+  "version": "0.1.0",
+  "description": "Sync explicit model selections across live OMP sessions in one profile.",
+  "type": "module",
+  "main": "./index.ts",
+  "files": ["index.ts"],
+  "omp": { "extensions": ["./index.ts"] },
+  "peerDependencies": { "@oh-my-pi/pi-coding-agent": "^19.2.1" },
+  "peerDependenciesMeta": { "@oh-my-pi/pi-coding-agent": { "optional": true } }
+}
