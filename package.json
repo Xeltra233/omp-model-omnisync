@@ -4,7 +4,7 @@
   "description": "Sync explicit model selections across live OMP sessions in one profile.",
   "type": "module",
   "main": "./index.ts",
-  "files": ["index.ts"],
+  "files": ["index.ts", "sync-channel.ts", "sync-policy.ts"],
   "omp": { "extensions": ["./index.ts"] },
   "peerDependencies": { "@oh-my-pi/pi-coding-agent": "^19.2.1" },
   "peerDependenciesMeta": { "@oh-my-pi/pi-coding-agent": { "optional": true } }

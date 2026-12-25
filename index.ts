@@ -1,7 +1,7 @@
-import { Database } from "bun:sqlite";
-import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { openSelectionChannel } from "./sync-channel";
+import { shouldApplyToRole } from "./sync-policy";
 
 const POLL_MS = 350;
 
@@ -35,40 +35,6 @@ function shouldReplayLatest(event: unknown, history: History): boolean {
   return false;
 }
 
-// The profile owns one last-value register, not a queue of commands. SQLite orders
-// competing writes; only a resumed transcript replays the latest selection.
-function channel(directory: string, replayLatest = false) {
-  const db = new Database(join(directory, "model-omnisync.db"), { create: true });
-  try {
-    db.run("PRAGMA busy_timeout = 100");
-    db.run(`CREATE TABLE IF NOT EXISTS selection (
-      slot INTEGER PRIMARY KEY CHECK (slot = 1), revision INTEGER NOT NULL, model TEXT NOT NULL
-    )`);
-    const read = db.query<{ revision: number; model: string }, [number]>(
-      "SELECT revision, model FROM selection WHERE slot = 1 AND revision > ?",
-    );
-    const write = db.query<{ revision: number }, [string]>(`
-      INSERT INTO selection VALUES (1, 1, ?)
-      ON CONFLICT(slot) DO UPDATE SET revision = revision + 1, model = excluded.model
-      RETURNING revision`);
-    let seen = replayLatest ? 0 : (read.get(0)?.revision ?? 0);
-    return {
-      publish(model: string) {
-        seen = write.get(model)!.revision;
-      },
-      receive() {
-        const next = read.get(seen);
-        if (!next) return;
-        seen = next.revision;
-        return next.model;
-      },
-      close: () => db.close(),
-    };
-  } catch (error) {
-    db.close();
-    throw error;
-  }
-}
 
 // OMP hot-reloads modelRoles, retry.fallbackChains and task.agentModelOverrides.
 // Only a live session's active model needs an explicit, non-persisting switch.
@@ -82,10 +48,11 @@ export default function omnisync(pi: ExtensionAPI) {
 
     const history = ctx.sessionManager;
     const session = history.getSessionId();
-    const changes = channel(pi.pi.getAgentDir(), shouldReplayLatest(event, history));
+    const changes = openSelectionChannel(pi.pi.getAgentDir(), shouldReplayLatest(event, history));
     let cursor = history.getLeafId();
     let applying = false;
     let closed = false;
+    let warnedRevision: number | undefined;
 
     function warn(message: string) {
       if (ctx.hasUI) ctx.ui.notify(`OmniSync: ${message}`, "warning");
@@ -109,18 +76,38 @@ export default function omnisync(pi: ExtensionAPI) {
         }
       }
 
-      // Leave the revision unread while streaming, so only the newest selection wins.
+      // setModel writes the default role. Never let a broadcast replace a
+      // session that is currently using a named role such as slow or smol.
+      const currentRole = lastChange(history, null)?.role;
+      if (!shouldApplyToRole(currentRole)) return;
+
+      // Leave the revision unread while streaming or on a named role, so only
+      // the newest selection wins when this session can safely apply it.
       if (!ctx.isIdle()) return;
-      const selector = changes.receive();
-      if (!selector) return;
+      const selection = changes.receive();
+      if (!selection) return;
+      const { revision, model: selector } = selection;
       const active = ctx.models.current();
-      if (active && formatModelStringWithRouting(active) === selector) return;
+      if (active && formatModelStringWithRouting(active) === selector) {
+        changes.acknowledge(revision);
+        return;
+      }
       const target = resolveExactModelIdentity(selector, ctx.modelRegistry);
-      if (!target) return warn(`当前会话找不到可用模型 ${selector}，未切换。`);
+      if (!target) {
+        if (warnedRevision !== revision) {
+          warn(`当前会话找不到可用模型 ${selector}，未切换；模型目录更新后会重试。`);
+          warnedRevision = revision;
+        }
+        return;
+      }
 
       applying = true;
       try {
-        if (!(await pi.setModel(target)) && !closed) warn(`当前会话无法使用 ${selector}。`);
+        if (await pi.setModel(target)) changes.acknowledge(revision);
+        else if (!closed && warnedRevision !== revision) {
+          warn(`当前会话无法使用 ${selector}；会保留原模型并重试。`);
+          warnedRevision = revision;
+        }
       } finally {
         applying = false;
         // setModel appends its own default-role entry. Consume that echo, but
